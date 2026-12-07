@@ -11,7 +11,7 @@ void serie(SemaforoFr s, double t0, double t1, double fr) {
 void main() {
   group('Basal', () {
     test('mide durante 60 s y muestra "Midiendo basal…"', () {
-      final s = SemaforoFr(edad: 7);
+      final s = SemaforoFr();
       serie(s, 0, 59, 20);
       expect(s.estado, EstadoSemaforo.midiendoBasal);
       expect(s.basalLista, isFalse);
@@ -23,7 +23,7 @@ void main() {
     });
 
     test('μ_b y σ_b (desviación muestral)', () {
-      final s = SemaforoFr(edad: 7);
+      final s = SemaforoFr();
       for (var t = 0; t <= 60; t++) {
         s.agregar(t.toDouble(), t.isEven ? 18 : 22);
       }
@@ -33,7 +33,7 @@ void main() {
     });
 
     test('las muestras en rojo no entran en la basal (regla 6)', () {
-      final s = SemaforoFr(edad: 7); // centil 99 = 27
+      final s = SemaforoFr(); // rango 18–30
       serie(s, 0, 30, 20);
       s.agregar(31, 35); // rojo
       expect(s.estado, EstadoSemaforo.rojo);
@@ -41,8 +41,8 @@ void main() {
       expect(s.mediaBasal, closeTo(20, 1e-9));
     });
 
-    test('basal fuera de rango por edad (regla 5)', () {
-      final s = SemaforoFr(edad: 8); // rango 14–25
+    test('basal fuera del rango de referencia (regla 5)', () {
+      final s = SemaforoFr(); // rango 18–30
       serie(s, 0, 60, 12);
       expect(s.basalFueraDeRango, isTrue);
       s.reiniciarBasal();
@@ -53,8 +53,8 @@ void main() {
 
   group('Semáforo', () {
     // Basal 20 ± 0 → límite = 20 + max(0, 10 % · 20) = 22.
-    SemaforoFr conBasal({int edad = 7}) {
-      final s = SemaforoFr(edad: edad);
+    SemaforoFr conBasal({RangoReferenciaFr rango = RangoReferenciaFr.general}) {
+      final s = SemaforoFr(rango: rango);
       serie(s, 0, 60, 20);
       return s;
     }
@@ -89,35 +89,48 @@ void main() {
       expect(s.estado, EstadoSemaforo.verde);
     });
 
-    test('rojo por centil 99 de la edad (8 años: > 25)', () {
-      final s = conBasal(edad: 8);
-      s.agregar(61, 25);
+    test('rojo por encima del máximo del rango (14–22: > 22)', () {
+      final s = conBasal(rango: RangoReferenciaFr.guia14a22);
+      s.agregar(61, 22);
       expect(s.estado, isNot(EstadoSemaforo.rojo));
-      s.agregar(62, 26);
+      s.agregar(62, 23);
       expect(s.estado, EstadoSemaforo.rojo);
     });
 
     test('rojo aunque la basal sea alta', () {
-      final s = SemaforoFr(edad: 7);
-      serie(s, 0, 60, 26); // basal alta, límite 28.6
-      s.agregar(61, 28); // bajo el límite verde pero > 27
+      final s = SemaforoFr(rango: RangoReferenciaFr.guia16a24);
+      serie(s, 0, 60, 23); // basal alta, límite 25.3
+      s.agregar(61, 24.5); // bajo el límite verde pero > 24
       expect(s.estado, EstadoSemaforo.rojo);
     });
 
-    test('sin umbrales para edades fuera de 6–8', () {
-      final s = SemaforoFr(edad: 10);
-      expect(s.umbrales, isNull);
-      serie(s, 0, 60, 40);
-      expect(s.basalFueraDeRango, isFalse);
-      s.agregar(61, 41);
+    test('FR baja por debajo del mínimo del rango', () {
+      final s = conBasal(); // rango 18–30
+      s.agregar(61, 17);
+      expect(s.estado, EstadoSemaforo.baja);
+      s.agregar(62, 19);
       expect(s.estado, EstadoSemaforo.verde);
+    });
+
+    test('el rango puede cambiarse durante la sesión', () {
+      final s = conBasal(); // 18–30
+      s.agregar(61, 21);
+      expect(s.estado, EstadoSemaforo.verde);
+      s.rango = RangoReferenciaFr.guia14a22;
+      s.agregar(62, 23);
+      expect(s.estado, EstadoSemaforo.rojo);
     });
   });
 
-  test('edadDesde acepta int, num y texto', () {
-    expect(edadDesde(7), 7);
-    expect(edadDesde(7.0), 7);
-    expect(edadDesde(' 8 '), 8);
-    expect(edadDesde(null), isNull);
+  test('rangos de referencia', () {
+    expect(RangoReferenciaFr.general.min, 18);
+    expect(RangoReferenciaFr.general.max, 30);
+    expect(RangoReferenciaFr.guia16a24.etiqueta, '16–24 rpm');
+    expect(RangoReferenciaFr.guia14a22.etiqueta, '14–22 rpm');
+    expect(
+      RangoReferenciaFr.desdeNombre('guia14a22'),
+      RangoReferenciaFr.guia14a22,
+    );
+    expect(RangoReferenciaFr.desdeNombre(null), RangoReferenciaFr.general);
   });
 }

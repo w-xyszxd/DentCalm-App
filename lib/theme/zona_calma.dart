@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 // ===========================================================================
 // SEMÁFORO DE FRECUENCIA RESPIRATORIA (FR) BASADO EN LA BASAL DE CADA NIÑO
@@ -9,7 +10,7 @@ import 'package:flutter/material.dart';
 // Fleming et al., Lancet 2011; parámetros de diseño, no valores clínicos
 // validados.
 //
-// Las constantes de abajo (k, Δ, T, ventana de basal y centiles por edad)
+// Las constantes de abajo (k, Δ, T, ventana de basal y rango de referencia)
 // son parámetros de diseño de DentCalm. Cambiarlas aquí cambia toda la app.
 
 class ParametrosSemaforo {
@@ -34,64 +35,70 @@ class ParametrosSemaforo {
   static const double ventanaBasalSeg = 60;
 }
 
-/// Umbrales por edad.
+/// Rango de referencia de la FR (rpm) que se usa como umbral.
 ///
-/// Fleming et al., Lancet 2011; parámetros de diseño, no valores clínicos
-/// validados.
-class UmbralesEdad {
-  /// Rango aceptable para la media basal (rpm).
-  final double basalMin;
-  final double basalMax;
+/// Por defecto 18–30 rpm. Algunas guías clínicas usan rangos más
+/// estrechos (16–24 o 14–22 rpm); el odontólogo puede elegirlos en Ajustes
+/// o desde la pantalla de monitoreo.
+enum RangoReferenciaFr {
+  general(18, 30, 'Rango general'),
+  guia16a24(16, 24, 'Guía clínica (estrecho)'),
+  guia14a22(14, 22, 'Guía clínica (más estrecho)');
 
-  /// Centil 99 de FR para la edad (rpm). Por encima → rojo.
-  final double centil99;
+  /// Por debajo → "FR baja".
+  final double min;
 
-  const UmbralesEdad({
-    required this.basalMin,
-    required this.basalMax,
-    required this.centil99,
-  });
+  /// Por encima → rojo ("FR alta").
+  final double max;
+  final String nombre;
 
-  /// Fleming et al., Lancet 2011; parámetros de diseño, no valores clínicos
-  /// validados.
-  static const seisASiete = UmbralesEdad(
-    basalMin: 16,
-    basalMax: 27,
-    centil99: 27,
-  );
+  const RangoReferenciaFr(this.min, this.max, this.nombre);
 
-  /// Fleming et al., Lancet 2011; parámetros de diseño, no valores clínicos
-  /// validados.
-  static const ocho = UmbralesEdad(basalMin: 14, basalMax: 25, centil99: 25);
+  String get etiqueta => '${min.toInt()}–${max.toInt()} rpm';
 
-  /// Umbrales para la edad del paciente (en años). Solo hay valores
-  /// definidos para 6–8 años; para otras edades devuelve null y no se
-  /// aplican ni el rojo por centil ni la verificación de la basal.
-  static UmbralesEdad? paraEdad(int? edad) => switch (edad) {
-    6 || 7 => seisASiete,
-    8 => ocho,
-    _ => null,
-  };
+  static RangoReferenciaFr desdeNombre(String? n) => RangoReferenciaFr.values
+      .firstWhere((r) => r.name == n, orElse: () => RangoReferenciaFr.general);
+}
+
+const String _kRangoFr = 'rangoReferenciaFr';
+
+/// Rango de referencia elegido (global, se recuerda entre sesiones).
+final ValueNotifier<RangoReferenciaFr> rangoFrNotifier =
+    ValueNotifier<RangoReferenciaFr>(RangoReferenciaFr.general);
+
+/// Carga el rango guardado. Se llama en main() antes de runApp.
+Future<void> cargarRangoFr() async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    rangoFrNotifier.value = RangoReferenciaFr.desdeNombre(
+      prefs.getString(_kRangoFr),
+    );
+  } catch (e) {
+    debugPrint('No se pudo leer el rango de FR guardado: $e');
+  }
+}
+
+Future<void> guardarRangoFr(RangoReferenciaFr rango) async {
+  rangoFrNotifier.value = rango;
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kRangoFr, rango.name);
+  } catch (e) {
+    debugPrint('No se pudo guardar el rango de FR: $e');
+  }
 }
 
 enum EstadoSemaforo {
   midiendoBasal('Midiendo basal…', Color(0xFF8A94A3)),
   verde('Respiración estable', Color(0xFF1F9D57)),
   ambar('Activación respiratoria', Color(0xFFE08A1E)),
-  rojo('FR alta: revisar llanto, habla o sensor', Color(0xFFD94B4B));
+  rojo('FR alta: revisar llanto, habla o sensor', Color(0xFFD94B4B)),
+  baja('FR baja: revisar respiración o sensor', Color(0xFF3B7DD8));
 
   final String texto;
   final Color color;
 
   const EstadoSemaforo(this.texto, this.color);
-}
-
-/// Lee la edad del paciente desde el dato de Firestore (int, num o texto).
-int? edadDesde(dynamic v) {
-  if (v is int) return v;
-  if (v is num) return v.toInt();
-  if (v is String) return int.tryParse(v.trim());
-  return null;
 }
 
 /// Motor del semáforo para UNA sesión. Recibe cada muestra de FR con el
@@ -101,13 +108,15 @@ int? edadDesde(dynamic v) {
 ///    Mientras tanto el estado es "Midiendo basal…".
 /// 2. Verde: FR < μ_b + max(k·σ_b, Δ·μ_b).
 /// 3. Ámbar: FR ≥ ese límite de forma sostenida durante ≥ T segundos.
-/// 4. Rojo: FR > centil 99 por edad (aunque la basal sea alta).
-/// 5. Si μ_b cae fuera del rango por edad → "Basal fuera de rango".
+/// 4. Rojo: FR > máximo del rango de referencia (aunque la basal sea alta).
+///    Azul ("FR baja"): FR < mínimo del rango de referencia.
+/// 5. Si μ_b cae fuera del rango de referencia → "Basal fuera de rango".
 /// 6. Las muestras en ámbar o rojo no actualizan la basal.
 class SemaforoFr {
-  final UmbralesEdad? umbrales;
+  /// Rango de referencia (umbral). Puede cambiarse durante la sesión.
+  RangoReferenciaFr rango;
 
-  SemaforoFr({required int? edad}) : umbrales = UmbralesEdad.paraEdad(edad);
+  SemaforoFr({this.rango = RangoReferenciaFr.general});
 
   final List<double> _muestrasBasal = [];
   double? _inicioBasal;
@@ -148,11 +157,11 @@ class SemaforoFr {
         .toDouble();
   }
 
-  /// La media basal está fuera del rango esperado para la edad.
+  /// La media basal está fuera del rango de referencia.
   bool get basalFueraDeRango {
-    final u = umbrales, m = _mediaBasal;
-    if (u == null || m == null) return false;
-    return m < u.basalMin || m > u.basalMax;
+    final m = _mediaBasal;
+    if (m == null) return false;
+    return m < rango.min || m > rango.max;
   }
 
   /// Segundos seguidos con la FR sobre el límite verde (0 si no lo está).
@@ -161,7 +170,8 @@ class SemaforoFr {
 
   void agregar(double t, double fr) {
     _ultimoT = t;
-    final rojo = umbrales != null && fr > umbrales!.centil99;
+    final rojo = fr > rango.max;
+    final baja = fr < rango.min;
 
     // ---- Medición basal ----
     if (!basalLista) {
@@ -173,7 +183,11 @@ class SemaforoFr {
           _muestrasBasal.length >= 2) {
         _calcularBasal();
       }
-      _estado = rojo ? EstadoSemaforo.rojo : EstadoSemaforo.midiendoBasal;
+      _estado = rojo
+          ? EstadoSemaforo.rojo
+          : baja
+          ? EstadoSemaforo.baja
+          : EstadoSemaforo.midiendoBasal;
       if (!basalLista) return;
     }
 
@@ -190,6 +204,8 @@ class SemaforoFr {
 
     _estado = rojo
         ? EstadoSemaforo.rojo
+        : baja
+        ? EstadoSemaforo.baja
         : ambar
         ? EstadoSemaforo.ambar
         : EstadoSemaforo.verde;

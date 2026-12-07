@@ -12,6 +12,7 @@ import 'package:fl_chart/fl_chart.dart' show FlSpot;
 import '../theme/app_theme.dart';
 import '../widgets/charts.dart';
 import '../widgets/ui.dart';
+import '../services/analizador_respiracion.dart';
 import '../services/ble_service.dart';
 import '../theme/zona_calma.dart';
 
@@ -30,24 +31,32 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
   Timer? timerDuracion;
   int segundos = 0;
 
-  int frActual = 0; // 0 hasta recibir el primer dato
-  final List<int> valoresFR = [];
+  /// FR válida de cada segundo de la sesión (solo segundos con medición).
+  final List<double> valoresFR = [];
   bool monitoreando = false;
   bool pausado = false;
 
   VentanaFr _ventana = VentanaFr.unMinuto;
 
-  // Suscripción al stream de FR del BleService. Al salir o finalizar SOLO
-  // se cancela esta suscripción: la banda sigue conectada.
+  // Suscripciones a los streams del BleService. Al salir o finalizar SOLO
+  // se cancelan estas suscripciones: la banda sigue conectada.
+  StreamSubscription<double>? _senalSub;
   StreamSubscription<int>? _frSub;
 
-  /// Puntos de la gráfica: x = segundo de la sesión, y = rpm.
+  /// Recibe la FR que calcula el ESP32 y la onda para la gráfica.
+  final AnalizadorRespiracion _analizador = AnalizadorRespiracion();
+
+  /// Reloj monótono para las marcas de tiempo de las muestras.
+  final Stopwatch _reloj = Stopwatch()..start();
+  Timer? _timerAnalisis;
+
+  double get _t => _reloj.elapsedMicroseconds / 1e6;
+
+  /// Puntos de la tendencia: x = segundo de la sesión, y = rpm.
   final List<FlSpot> puntosFR = [];
 
-  /// Semáforo basado en la basal de este niño (usa su edad de Firestore).
-  late final SemaforoFr _semaforo = SemaforoFr(
-    edad: edadDesde((widget.patient.data() as Map<String, dynamic>)['edad']),
-  );
+  /// Semáforo basado en la basal de este niño y el rango de referencia.
+  final SemaforoFr _semaforo = SemaforoFr(rango: rangoFrNotifier.value);
 
   bool get dispositivoConectado => _ble.conectado;
 
@@ -55,16 +64,22 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
   void initState() {
     super.initState();
     _ble.addListener(_onCambioBle);
+    rangoFrNotifier.addListener(_onCambioRango);
 
-    _frSub = _ble.frStream.listen((frRecibida) {
+    _senalSub = _ble.senalStream.listen((v) {
       if (pausado) return; // en pausa no se registran datos
-      setState(() {
-        frActual = frRecibida;
-        valoresFR.add(frActual);
-        puntosFR.add(FlSpot(segundos.toDouble(), frRecibida.toDouble()));
-        _semaforo.agregar(segundos.toDouble(), frRecibida.toDouble());
-      });
+      _analizador.agregarMuestra(_t, v);
     });
+    _frSub = _ble.frStream.listen((fr) {
+      if (pausado) return;
+      _analizador.agregarFr(_t, fr.toDouble());
+    });
+
+    // Actualiza el estado y redibuja la onda ~10 veces por segundo.
+    _timerAnalisis = Timer.periodic(
+      const Duration(milliseconds: 100),
+      (_) => _analizador.actualizar(_t),
+    );
 
     // Si la banda ya estaba conectada, la sesión empieza de inmediato.
     if (_ble.conectado) _iniciarMonitoreo();
@@ -76,6 +91,11 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
     // el cronómetro sigue y los datos vuelven cuando el BleService reconecta.
     if (_ble.conectado && !monitoreando) _iniciarMonitoreo();
     setState(() {});
+  }
+
+  void _onCambioRango() {
+    if (!mounted) return;
+    setState(() => _semaforo.rango = rangoFrNotifier.value);
   }
 
   void _iniciarMonitoreo() {
@@ -95,13 +115,26 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
   void _iniciarCronometro() {
     timerDuracion?.cancel();
     timerDuracion = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (monitoreando && !pausado) {
-        setState(() => segundos++);
-      }
+      if (!monitoreando || pausado) return;
+      setState(() {
+        segundos++;
+        // Solo se registra una FR nueva del ESP32. Sin señal, calibrando o
+        // mostrando la última FR válida (F:0 momentáneo): no se guarda.
+        final fr = _analizador.rpm;
+        if (fr != null && !_analizador.retenida) {
+          valoresFR.add(fr);
+          puntosFR.add(FlSpot(segundos.toDouble(), fr));
+          _semaforo.agregar(segundos.toDouble(), fr);
+        }
+      });
     });
   }
 
-  void _alternarPausa() => setState(() => pausado = !pausado);
+  void _alternarPausa() {
+    setState(() => pausado = !pausado);
+    // Al reanudar se vuelve a calibrar con señal nueva.
+    if (!pausado) _analizador.reiniciar();
+  }
 
   /// "Repetir medición" de la basal.
   void _repetirBasal() => setState(_semaforo.reiniciarBasal);
@@ -114,12 +147,12 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
 
   int get frMinima {
     if (valoresFR.isEmpty) return 0;
-    return valoresFR.reduce(min);
+    return valoresFR.reduce(min).round();
   }
 
   int get frMaxima {
     if (valoresFR.isEmpty) return 0;
-    return valoresFR.reduce(max);
+    return valoresFR.reduce(max).round();
   }
 
   String get tiempoFormateado {
@@ -130,9 +163,14 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
 
   void _cancelarSuscripciones() {
     timerDuracion?.cancel();
+    _timerAnalisis?.cancel();
+    _timerAnalisis = null;
+    _senalSub?.cancel();
+    _senalSub = null;
     _frSub?.cancel();
     _frSub = null;
     _ble.removeListener(_onCambioBle);
+    rangoFrNotifier.removeListener(_onCambioRango);
   }
 
   void finalizarSesion() {
@@ -153,6 +191,7 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
           duracion: segundos,
           basalMedia: _semaforo.mediaBasal,
           basalDesvio: _semaforo.desvioBasal,
+          rango: _semaforo.rango,
         ),
       ),
     );
@@ -161,6 +200,7 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
   @override
   void dispose() {
     _cancelarSuscripciones();
+    _analizador.dispose();
     super.dispose();
   }
 
@@ -170,19 +210,95 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
     final nombre = (datos['nombre'] ?? 'Sin nombre').toString();
     final ancho = MediaQuery.sizeOf(context).width;
     final dosColumnas = ancho >= 1180;
+    final rango = _semaforo.rango;
 
-    final tarjetaFr = _TarjetaFrecuencia(
-      frActual: frActual,
-      conectado: dispositivoConectado,
-      estado: _ble.estado,
-      reconectando: _ble.reconectando,
-      pausado: pausado,
-      puedeFinalizar: monitoreando,
-      onFinalizar: finalizarSesion,
-      onPausar: _alternarPausa,
-      onConectar: conectarDispositivo,
-      semaforo: _semaforo,
-      onRepetirBasal: _repetirBasal,
+    // La tarjeta de FR y la onda se redibujan con cada cálculo del
+    // analizador (~10 Hz); el resto de la pantalla, una vez por segundo.
+    final tarjetaFr = ListenableBuilder(
+      listenable: _analizador,
+      builder: (context, _) => _TarjetaFrecuencia(
+        rpm: _analizador.rpm,
+        medicion: _analizador.estado,
+        segundosParaCalibrar: _analizador.segundosParaCalibrar,
+        progresoCalibracion: _analizador.progresoCalibracion,
+        retenida: _analizador.retenida,
+        segundosDesdeUltimaValida: _analizador.segundosDesdeUltimaValida,
+        conectado: dispositivoConectado,
+        estado: _ble.estado,
+        reconectando: _ble.reconectando,
+        pausado: pausado,
+        puedeFinalizar: monitoreando,
+        onFinalizar: finalizarSesion,
+        onPausar: _alternarPausa,
+        onConectar: conectarDispositivo,
+        semaforo: _semaforo,
+        onRepetirBasal: _repetirBasal,
+      ),
+    );
+
+    final tarjetaOnda = GlassCard(
+      padding: const EdgeInsets.fromLTRB(20, 22, 24, 16),
+      child: ListenableBuilder(
+        listenable: _analizador,
+        builder: (context, _) {
+          final medicion = _analizador.estado;
+          final rpm = _analizador.rpm;
+          final color = rpm == null
+              ? AppTheme.primary
+              : _colorPara(_semaforo.estado);
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Señal respiratoria en vivo',
+                          style: AppText.titulo(size: 18),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Últimos '
+                          '${ParametrosRespiracion.graficaSeg.toInt()} s',
+                          style: AppText.texto(size: 13, color: Colors.grey),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (rpm != null && !pausado)
+                    Text(
+                      '${rpm.round()} rpm',
+                      style: AppText.titulo(
+                        size: 18,
+                        weight: FontWeight.w700,
+                        color: color,
+                      ),
+                    ),
+                ],
+              ),
+              if (!pausado && medicion == EstadoMedicion.calibrando) ...[
+                const SizedBox(height: 12),
+                _AvisoCalibrando(
+                  segundos: _analizador.segundosParaCalibrar,
+                  progreso: _analizador.progresoCalibracion,
+                ),
+              ],
+              const SizedBox(height: 14),
+              SizedBox(
+                height: 170,
+                child: OndaRespiratoriaChart(
+                  puntos: pausado ? const [] : _analizador.onda,
+                  segundos: ParametrosRespiracion.graficaSeg,
+                  color: color,
+                ),
+              ),
+            ],
+          );
+        },
+      ),
     );
 
     final tarjetaGrafica = GlassCard(
@@ -217,20 +333,23 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
           ),
           const SizedBox(height: 18),
           SizedBox(
-            height: 300,
+            height: 260,
             child: FrEnVivoChart(
               puntos: puntosFR,
               ventana: _ventana,
               bandaDesde: _semaforo.mediaBasal,
               bandaHasta: _semaforo.limiteVerde,
-              umbralRojo: _semaforo.umbrales?.centil99,
+              rangoMin: rango.min,
+              rangoMax: rango.max,
             ),
           ),
           const SizedBox(height: 10),
           Wrap(
             spacing: 18,
             runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
+              _SelectorRango(actual: rango),
               _Leyenda(
                 color: EstadoSemaforo.verde.color.withValues(alpha: 0.35),
                 texto: _semaforo.basalLista
@@ -239,13 +358,6 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
                           '${_semaforo.limiteVerde!.toStringAsFixed(1)} rpm)'
                     : 'Zona calma: se calcula tras la basal',
               ),
-              if (_semaforo.umbrales != null)
-                _Leyenda(
-                  color: AppTheme.danger.withValues(alpha: 0.6),
-                  texto:
-                      'Centil 99 por edad '
-                      '(${_semaforo.umbrales!.centil99.toInt()} rpm)',
-                ),
               const _Leyenda(
                 color: AppTheme.danger,
                 texto: 'Máximo',
@@ -323,18 +435,27 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (dosColumnas)
-                IntrinsicHeight(
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      SizedBox(width: 340, child: tarjetaFr),
-                      const SizedBox(width: 20),
-                      Expanded(child: tarjetaGrafica),
-                    ],
-                  ),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(width: 340, child: tarjetaFr),
+                    const SizedBox(width: 20),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          tarjetaOnda,
+                          const SizedBox(height: 20),
+                          tarjetaGrafica,
+                        ],
+                      ),
+                    ),
+                  ],
                 )
               else ...[
                 tarjetaFr,
+                const SizedBox(height: 20),
+                tarjetaOnda,
                 const SizedBox(height: 20),
                 tarjetaGrafica,
               ],
@@ -348,11 +469,116 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
   }
 }
 
+Color _colorPara(EstadoSemaforo e) =>
+    e == EstadoSemaforo.midiendoBasal ? AppTheme.primary : e.color;
+
+// =====================================================
+// AVISO DE CALIBRACIÓN INICIAL
+// =====================================================
+class _AvisoCalibrando extends StatelessWidget {
+  final int segundos;
+  final double progreso;
+
+  const _AvisoCalibrando({required this.segundos, required this.progreso});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      decoration: BoxDecoration(
+        color: AppTheme.primary.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              const Icon(AppIcons.timer, size: 18, color: AppTheme.primary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Espera unos segundos: la banda está calculando la '
+                  'primera RPM'
+                  '${segundos > 0 ? ' (≈ $segundos s)' : ''}.',
+                  style: AppText.texto(size: 13, weight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(4),
+            child: LinearProgressIndicator(
+              value: progreso,
+              minHeight: 5,
+              color: AppTheme.primary,
+              backgroundColor: AppTheme.primary.withValues(alpha: 0.15),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// =====================================================
+// SELECTOR DEL RANGO DE REFERENCIA (UMBRAL)
+// =====================================================
+class _SelectorRango extends StatelessWidget {
+  final RangoReferenciaFr actual;
+
+  const _SelectorRango({required this.actual});
+
+  @override
+  Widget build(BuildContext context) {
+    return PopupMenuButton<RangoReferenciaFr>(
+      tooltip: 'Cambiar rango de referencia',
+      initialValue: actual,
+      onSelected: guardarRangoFr,
+      itemBuilder: (_) => [
+        for (final r in RangoReferenciaFr.values)
+          PopupMenuItem(value: r, child: Text('${r.etiqueta} · ${r.nombre}')),
+      ],
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          border: Border.all(color: AppTheme.danger.withValues(alpha: 0.5)),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              'Rango de referencia ${actual.etiqueta}',
+              style: AppText.texto(
+                size: 12,
+                weight: FontWeight.w700,
+                color: AppTheme.danger,
+              ),
+            ),
+            const SizedBox(width: 4),
+            const Icon(AppIcons.caretRight, size: 12, color: AppTheme.danger),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 // =====================================================
 // TARJETA "FRECUENCIA ACTUAL"
 // =====================================================
 class _TarjetaFrecuencia extends StatelessWidget {
-  final int frActual;
+  /// RPM válida actual (null = no se muestra ningún valor).
+  final double? rpm;
+  final EstadoMedicion medicion;
+  final int segundosParaCalibrar;
+  final double progresoCalibracion;
+
+  /// La RPM mostrada es la última válida (el ESP32 envía F:0 por ahora).
+  final bool retenida;
+  final int segundosDesdeUltimaValida;
   final bool conectado;
   final BleEstado estado;
   final bool reconectando;
@@ -365,7 +591,12 @@ class _TarjetaFrecuencia extends StatelessWidget {
   final VoidCallback onRepetirBasal;
 
   const _TarjetaFrecuencia({
-    required this.frActual,
+    required this.rpm,
+    required this.medicion,
+    required this.segundosParaCalibrar,
+    required this.progresoCalibracion,
+    required this.retenida,
+    required this.segundosDesdeUltimaValida,
     required this.conectado,
     required this.estado,
     required this.reconectando,
@@ -381,12 +612,30 @@ class _TarjetaFrecuencia extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final hayDato = frActual > 0;
+    final fr = pausado ? null : rpm;
+    final hayDato = fr != null;
 
-    // Semáforo (basado en la basal de este niño).
+    // Sin una RPM válida no se muestra ningún valor, solo el motivo.
+    // Con RPM válida: semáforo (basal de este niño + rango de referencia).
     final estadoSem = semaforo.estado;
-    final (String textoZona, Color colorZona, IconData iconoZona) = !hayDato
-        ? ('Esperando datos', Colors.grey, AppIcons.wind)
+    final (String textoZona, Color colorZona, IconData iconoZona) = pausado
+        ? ('En pausa', Colors.grey, AppIcons.pause)
+        : !conectado
+        ? ('Banda desconectada', Colors.grey, AppIcons.bluetoothSlash)
+        : !hayDato
+        ? switch (medicion) {
+            EstadoMedicion.calibrando => (
+              'Calculando FR…',
+              AppTheme.primary,
+              AppIcons.timer,
+            ),
+            EstadoMedicion.sinRespiracion => (
+              'Sin patrón respiratorio estable: revisa la banda',
+              const Color(0xFFE08A1E),
+              AppIcons.warningCircle,
+            ),
+            _ => ('Sin señal de la banda', Colors.grey, AppIcons.wind),
+          }
         : (
             estadoSem.texto,
             estadoSem.color,
@@ -395,6 +644,7 @@ class _TarjetaFrecuencia extends StatelessWidget {
               EstadoSemaforo.verde => AppIcons.smiley,
               EstadoSemaforo.ambar => AppIcons.trendUp,
               EstadoSemaforo.rojo => AppIcons.warningCircle,
+              EstadoSemaforo.baja => AppIcons.trendDown,
             },
           );
 
@@ -424,7 +674,7 @@ class _TarjetaFrecuencia extends StatelessWidget {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   Text(
-                    hayDato ? '$frActual' : '--',
+                    hayDato ? '${fr.round()}' : '--',
                     style: AppText.titulo(
                       size: 64,
                       weight: FontWeight.w700,
@@ -439,6 +689,14 @@ class _TarjetaFrecuencia extends StatelessWidget {
                       color: Colors.grey,
                     ),
                   ),
+                  if (hayDato && retenida)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        'última válida · hace $segundosDesdeUltimaValida s',
+                        style: AppText.texto(size: 11, color: Colors.grey),
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -472,7 +730,13 @@ class _TarjetaFrecuencia extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 10),
-          _InfoBasal(semaforo: semaforo, onRepetir: onRepetirBasal),
+          if (!pausado && conectado && medicion == EstadoMedicion.calibrando)
+            _AvisoCalibrando(
+              segundos: segundosParaCalibrar,
+              progreso: progresoCalibracion,
+            )
+          else if (hayDato || semaforo.basalLista)
+            _InfoBasal(semaforo: semaforo, onRepetir: onRepetirBasal),
 
           const SizedBox(height: 24),
 
@@ -578,16 +842,14 @@ class _InfoBasal extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         ...lineas,
-        if (semaforo.umbrales == null)
-          Padding(
-            padding: const EdgeInsets.only(top: 4),
-            child: Text(
-              'Sin umbrales por edad para este paciente '
-              '(definidos para 6–8 años).',
-              textAlign: TextAlign.center,
-              style: gris,
-            ),
+        Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: Text(
+            'Rango de referencia: ${semaforo.rango.etiqueta}',
+            textAlign: TextAlign.center,
+            style: gris,
           ),
+        ),
         if (semaforo.basalFueraDeRango) ...[
           const SizedBox(height: 10),
           Container(
@@ -607,11 +869,7 @@ class _InfoBasal extends StatelessWidget {
                     color: AppTheme.danger,
                   ),
                 ),
-                Text(
-                  'Rango esperado: ${semaforo.umbrales!.basalMin.toInt()}–'
-                  '${semaforo.umbrales!.basalMax.toInt()} rpm',
-                  style: gris,
-                ),
+                Text('Rango esperado: ${semaforo.rango.etiqueta}', style: gris),
                 TextButton.icon(
                   onPressed: onRepetir,
                   icon: const Icon(AppIcons.arrowsClockwise, size: 18),
@@ -835,6 +1093,9 @@ class FeedbackScreen extends StatefulWidget {
   final double? basalMedia;
   final double? basalDesvio;
 
+  /// Rango de referencia (umbral) usado en la sesión.
+  final RangoReferenciaFr? rango;
+
   const FeedbackScreen({
     super.key,
     required this.patient,
@@ -844,6 +1105,7 @@ class FeedbackScreen extends StatefulWidget {
     required this.duracion,
     this.basalMedia,
     this.basalDesvio,
+    this.rango,
   });
 
   @override
@@ -886,6 +1148,10 @@ class _FeedbackScreenState extends State<FeedbackScreen> {
         // Basal del semáforo (si se completó la medición).
         if (widget.basalMedia != null) 'basalMedia': widget.basalMedia,
         if (widget.basalDesvio != null) 'basalDesvio': widget.basalDesvio,
+        if (widget.rango != null) ...{
+          'rangoRefMin': widget.rango!.min,
+          'rangoRefMax': widget.rango!.max,
+        },
         'feedback': feedbackController.text.trim(),
         'fecha': FieldValue.serverTimestamp(),
       });

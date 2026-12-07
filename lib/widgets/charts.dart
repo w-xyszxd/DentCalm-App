@@ -29,22 +29,28 @@ RangeAnnotations _franjaCalma(double? desde, double? hasta) =>
         ],
       );
 
-/// Bordes punteados de la zona calma con su etiqueta y, si hay umbral por
-/// edad, la línea del centil 99.
+/// Bordes punteados de la zona calma con su etiqueta y las líneas del
+/// rango de referencia (mínimo y máximo).
 ExtraLinesData _lineasReferencia(
   double? desde,
   double? hasta,
-  double? umbralRojo,
+  double? rangoMin,
+  double? rangoMax,
 ) {
-  HorizontalLine punteada(double y, Color c, String? texto) => HorizontalLine(
+  HorizontalLine punteada(
+    double y,
+    Color c,
+    String? texto, {
+    Alignment alineacion = Alignment.topRight,
+  }) => HorizontalLine(
     y: y,
     color: c.withValues(alpha: 0.55),
     strokeWidth: 1,
     dashArray: [4, 4],
     label: HorizontalLineLabel(
       show: texto != null,
-      alignment: Alignment.topRight,
-      padding: const EdgeInsets.only(right: 6, bottom: 2),
+      alignment: alineacion,
+      padding: const EdgeInsets.only(right: 6, bottom: 2, top: 2),
       style: AppText.texto(size: 11, weight: FontWeight.w700, color: c),
       labelResolver: (_) => texto ?? '',
     ),
@@ -56,8 +62,15 @@ ExtraLinesData _lineasReferencia(
         punteada(hasta, _verdeSemaforo, 'Zona calma'),
         punteada(desde, _verdeSemaforo, null),
       ],
-      if (umbralRojo != null)
-        punteada(umbralRojo, AppTheme.danger, 'Centil 99 por edad'),
+      if (rangoMax != null)
+        punteada(rangoMax, AppTheme.danger, 'Máx. ${rangoMax.toInt()} rpm'),
+      if (rangoMin != null)
+        punteada(
+          rangoMin,
+          EstadoSemaforo.baja.color,
+          'Mín. ${rangoMin.toInt()} rpm',
+          alineacion: Alignment.bottomRight,
+        ),
     ],
   );
 }
@@ -82,7 +95,7 @@ AxisTitles _ejeRpm() => AxisTitles(
 );
 
 /// Rango vertical con margen. [ys] incluye los datos y las referencias
-/// que deban verse (zona calma, centil 99).
+/// que deban verse (zona calma, rango de referencia).
 (double, double) _rangoY(Iterable<double> ys) {
   final lista = ys.toList();
   var lo = 12.0;
@@ -131,8 +144,9 @@ class FrEnVivoChart extends StatelessWidget {
   final double? bandaDesde;
   final double? bandaHasta;
 
-  /// Centil 99 por edad (línea roja), si hay umbral para su edad.
-  final double? umbralRojo;
+  /// Rango de referencia (umbrales mínimo y máximo).
+  final double? rangoMin;
+  final double? rangoMax;
 
   const FrEnVivoChart({
     super.key,
@@ -140,7 +154,8 @@ class FrEnVivoChart extends StatelessWidget {
     required this.ventana,
     this.bandaDesde,
     this.bandaHasta,
-    this.umbralRojo,
+    this.rangoMin,
+    this.rangoMax,
   });
 
   static FlSpot _max(List<FlSpot> l) => l.reduce((a, b) => b.y > a.y ? b : a);
@@ -151,7 +166,7 @@ class FrEnVivoChart extends StatelessWidget {
     if (puntos.isEmpty) {
       return Center(
         child: Text(
-          'La gráfica aparecerá al recibir los primeros datos de la banda.',
+          'La tendencia aparecerá cuando haya una FR válida.',
           textAlign: TextAlign.center,
           style: AppText.texto(color: Colors.grey),
         ),
@@ -175,7 +190,8 @@ class FrEnVivoChart extends StatelessWidget {
       ...visibles.map((p) => p.y),
       ?bandaDesde,
       ?bandaHasta,
-      ?umbralRojo,
+      ?rangoMin,
+      ?rangoMax,
     ]);
 
     // Marcas del eje X: cada 10 s (1 min), cada minuto (5 min) o
@@ -224,7 +240,12 @@ class FrEnVivoChart extends StatelessWidget {
         maxY: maxY,
         clipData: const FlClipData.all(),
         rangeAnnotations: _franjaCalma(bandaDesde, bandaHasta),
-        extraLinesData: _lineasReferencia(bandaDesde, bandaHasta, umbralRojo),
+        extraLinesData: _lineasReferencia(
+          bandaDesde,
+          bandaHasta,
+          rangoMin,
+          rangoMax,
+        ),
         gridData: FlGridData(
           drawVerticalLine: true,
           verticalInterval: marca,
@@ -287,6 +308,103 @@ class FrEnVivoChart extends StatelessWidget {
           ),
         ),
         lineBarsData: [linea],
+      ),
+    );
+  }
+}
+
+// ===========================================================================
+// MONITOREO: ONDA RESPIRATORIA EN VIVO
+// ===========================================================================
+
+/// Onda respiratoria (señal de la banda sin deriva) de los últimos
+/// segundos. [puntos]: x = segundos relativos a ahora (≤ 0), y = señal.
+class OndaRespiratoriaChart extends StatelessWidget {
+  final List<({double t, double v})> puntos;
+
+  /// Segundos visibles.
+  final double segundos;
+
+  /// Color de la línea (p. ej. el del estado actual).
+  final Color color;
+
+  const OndaRespiratoriaChart({
+    super.key,
+    required this.puntos,
+    required this.segundos,
+    this.color = AppTheme.primary,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (puntos.length < 2) {
+      return Center(
+        child: Text(
+          'Esperando la señal de la banda…',
+          textAlign: TextAlign.center,
+          style: AppText.texto(color: Colors.grey),
+        ),
+      );
+    }
+
+    // Rango simétrico alrededor de 0 para que la onda quede centrada.
+    var amp = 0.0;
+    for (final p in puntos) {
+      amp = math.max(amp, p.v.abs());
+    }
+    if (amp <= 0) amp = 1;
+    amp *= 1.15;
+
+    return LineChart(
+      duration: Duration.zero, // sin animación: se redibuja en tiempo real
+      LineChartData(
+        minX: -segundos,
+        maxX: 0,
+        minY: -amp,
+        maxY: amp,
+        clipData: const FlClipData.all(),
+        lineTouchData: const LineTouchData(enabled: false),
+        borderData: FlBorderData(show: false),
+        gridData: FlGridData(
+          drawHorizontalLine: true,
+          drawVerticalLine: true,
+          horizontalInterval: amp,
+          verticalInterval: 5,
+          getDrawingHorizontalLine: (_) =>
+              FlLine(color: _gris(context), strokeWidth: 1),
+          getDrawingVerticalLine: (_) =>
+              FlLine(color: _gris(context), strokeWidth: 1, dashArray: [3, 4]),
+        ),
+        titlesData: FlTitlesData(
+          topTitles: const AxisTitles(),
+          rightTitles: const AxisTitles(),
+          leftTitles: const AxisTitles(),
+          bottomTitles: AxisTitles(
+            sideTitles: SideTitles(
+              showTitles: true,
+              interval: 5,
+              reservedSize: 24,
+              getTitlesWidget: (v, meta) =>
+                  _eje(v == 0 ? 'ahora' : '${v.toInt()} s', meta),
+            ),
+          ),
+        ),
+        lineBarsData: [
+          LineChartBarData(
+            spots: [for (final p in puntos) FlSpot(p.t, p.v)],
+            isCurved: true,
+            preventCurveOverShooting: true,
+            barWidth: 2.5,
+            color: color,
+            dotData: const FlDotData(show: false),
+            belowBarData: BarAreaData(
+              show: true,
+              color: color.withValues(alpha: 0.08),
+              cutOffY: 0,
+              applyCutOffY: true,
+            ),
+          ),
+        ],
       ),
     );
   }

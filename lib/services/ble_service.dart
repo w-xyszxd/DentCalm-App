@@ -11,7 +11,7 @@ enum BleEstado { desconectado, conectando, conectado }
 /// se navega entre pantallas y se cambia de paciente.
 ///
 /// Protocolo del ESP32 (texto por notificaciones):
-///   `F:<int>`    -> frecuencia respiratoria (rpm)  -> [frStream]
+///   `F:<int>`    -> FR calculada por el ESP32 (rpm; 0 = sin FR válida) -> [frStream]
 ///   `V:<double>` -> punto de la señal respiratoria -> [senalStream]
 class BleService extends ChangeNotifier {
   BleService._();
@@ -35,8 +35,7 @@ class BleService extends ChangeNotifier {
   bool _desconexionManual = false;
   String? _ultimoError;
 
-  final StreamController<int> _frController =
-      StreamController<int>.broadcast();
+  final StreamController<int> _frController = StreamController<int>.broadcast();
   final StreamController<double> _senalController =
       StreamController<double>.broadcast();
 
@@ -44,8 +43,7 @@ class BleService extends ChangeNotifier {
   bool get conectado => _estado == BleEstado.conectado;
 
   /// true mientras se intenta recuperar una conexión que se cayó sola.
-  bool get reconectando =>
-      _estado == BleEstado.conectando && _reintento > 0;
+  bool get reconectando => _estado == BleEstado.conectando && _reintento > 0;
   int get reintento => _reintento;
 
   String? get nombreDispositivo {
@@ -158,8 +156,10 @@ class BleService extends ChangeNotifier {
       final valor = double.tryParse(texto.substring(2));
       if (valor != null) _senalController.add(valor);
     } else if (texto.startsWith('F:')) {
+      // F:0 = el ESP32 aún no tiene una FR válida (también se reenvía para
+      // que la app deje de mostrar el valor anterior).
       final fr = int.tryParse(texto.substring(2));
-      if (fr != null && fr > 0) _frController.add(fr);
+      if (fr != null && fr >= 0) _frController.add(fr);
     }
   }
 
@@ -180,8 +180,7 @@ class BleService extends ChangeNotifier {
 
     if (_reintento >= maxReintentos) {
       debugPrint('BLE: se agotaron los reintentos.');
-      _ultimoError =
-          'Se perdió la conexión con la banda. Vuelve a conectarla.';
+      _ultimoError = 'Se perdió la conexión con la banda. Vuelve a conectarla.';
       _reintento = 0;
       _setEstado(BleEstado.desconectado);
       return;

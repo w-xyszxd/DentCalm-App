@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'theme/app_icons.dart';
 
 import 'theme/app_theme.dart';
+import 'theme/zona_calma.dart';
 
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -19,6 +20,7 @@ Future<void> main() async {
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
 
   await loadThemeMode();
+  await cargarRangoFr();
 
   runApp(const DentCalmApp());
 }

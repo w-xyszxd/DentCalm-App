@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../theme/app_icons.dart';
 import '../theme/app_theme.dart';
+import '../theme/zona_calma.dart';
 import 'bluetooth_screen.dart';
 
 class SettingsScreen extends StatelessWidget {
@@ -70,6 +71,62 @@ class SettingsScreen extends StatelessWidget {
                         value: dark,
                         onChanged: (_) => toggleThemeMode(),
                       ),
+                    ),
+                  ),
+
+                  const SizedBox(height: 24),
+                  Text(
+                    'Rango de referencia de la FR',
+                    style: AppText.titulo(size: 17),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Umbral del monitoreo. Por defecto 18–30 rpm; algunas '
+                    'guías clínicas usan rangos más estrechos.',
+                    style: AppText.texto(size: 13, color: Colors.grey),
+                  ),
+                  const SizedBox(height: 10),
+                  GlassCard(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 8,
+                    ),
+                    child: ValueListenableBuilder<RangoReferenciaFr>(
+                      valueListenable: rangoFrNotifier,
+                      builder: (context, actual, _) =>
+                          RadioGroup<RangoReferenciaFr>(
+                            groupValue: actual,
+                            onChanged: (r) {
+                              if (r != null) guardarRangoFr(r);
+                            },
+                            child: Column(
+                              children: [
+                                for (final r in RangoReferenciaFr.values)
+                                  RadioListTile<RangoReferenciaFr>(
+                                    value: r,
+                                    contentPadding: const EdgeInsets.symmetric(
+                                      horizontal: 4,
+                                    ),
+                                    title: Text(
+                                      r.etiqueta,
+                                      style: AppText.texto(
+                                        size: 16,
+                                        weight: FontWeight.w700,
+                                      ),
+                                    ),
+                                    subtitle: Text(
+                                      r == RangoReferenciaFr.general
+                                          ? '${r.nombre} (predeterminado)'
+                                          : r.nombre,
+                                      style: AppText.texto(
+                                        size: 13,
+                                        color: Colors.grey,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
                     ),
                   ),
 
